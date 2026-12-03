@@ -63,7 +63,7 @@ http://localhost:8000
 
 ## Acceso y permisos
 
-El dashboard se muestra inicialmente sin iniciar sesión y puede ser consultado por cualquier visitante. El usuario común no necesita cuenta ni credenciales: solo consulta la información pública. Únicamente el administrador inicia sesión, ve y puede usar la opción **Actualizar Excel**; esta restricción también se valida en la API.
+El catálogo es público. La API exige una sesión de administrador para crear proyectos, guardar clasificaciones manuales e importar reportes Excel.
 
 Antes de desplegar, configure estas variables de entorno con valores seguros:
 

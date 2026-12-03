@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 from datetime import datetime, timezone
 
-from fastapi import FastAPI, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -144,13 +144,9 @@ def current_user(request: Request) -> dict[str, str] | None:
     return {"username": str(user.get("username", "")), "role": user["role"]}
 
 
-def require_admin(request: Request) -> dict[str, str]:
-    user = current_user(request)
-    if not user:
-        raise HTTPException(status_code=401, detail="Inicia sesión como administrador para actualizar los Excel.")
-    if user["role"] != "admin":
-        raise HTTPException(status_code=403, detail="Solo los administradores pueden actualizar los Excel.")
-    return user
+def require_admin(request: Request) -> None:
+    if not current_user(request):
+        raise HTTPException(status_code=401, detail="Inicia sesión como administrador para realizar esta acción.")
 
 
 def get_conn():
@@ -325,7 +321,7 @@ def get_projects() -> list[dict[str, Any]]:
     ]
 
 
-@app.post("/api/projects", status_code=201)
+@app.post("/api/projects", status_code=201, dependencies=[Depends(require_admin)])
 def create_project(project: ProjectIn) -> dict[str, Any]:
     codigo = clean_optional(project.codigo_hermes)
 
@@ -341,7 +337,7 @@ def create_project(project: ProjectIn) -> dict[str, Any]:
                   subcategoria_id, subcategoria, clasificacion_origen,
                   clasificacion_confianza, clasificacion_revisada,
                   clasificacion_actualizada_en, texto_ml
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     next_id,
@@ -416,7 +412,7 @@ def create_project(project: ProjectIn) -> dict[str, Any]:
     return row_to_project(row, products, keywords)
 
 
-@app.patch("/api/projects/{project_id}/classification")
+@app.patch("/api/projects/{project_id}/classification", dependencies=[Depends(require_admin)])
 def update_project_classification(
     project_id: int,
     classification: ProjectClassificationIn,
@@ -479,14 +475,12 @@ def update_project_classification(
     return row_to_project(row, products, keywords)
 
 
-@app.post("/api/projects/import-excel")
+@app.post("/api/projects/import-excel", dependencies=[Depends(require_admin)])
 async def import_projects_excel(
-    request: Request,
     dry_run: bool = Query(default=True),
     gru_file: UploadFile = File(...),
     products_file: UploadFile = File(...),
 ) -> dict[str, Any]:
-    require_admin(request)
     uploads = {
         "GRU": gru_file,
         "Productos": products_file,

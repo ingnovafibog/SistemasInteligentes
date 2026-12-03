@@ -686,7 +686,8 @@ function openDetailModal(p) {
   const achievedProducts = p.productos_logrados || [];
   const proposedHTML = proposedProducts.map(pr => `<li>${pr}</li>`).join('');
   const achievedHTML = achievedProducts.map(pr => `<li>${pr}</li>`).join('');
-  const classificationHTML = isUnclassifiedProject(p) ? renderClassificationForm(p) : '';
+  const canClassify = currentUser?.role === 'admin' && isUnclassifiedProject(p);
+  const classificationHTML = canClassify ? renderClassificationForm(p) : '';
 
   content.innerHTML = `
     <div class="detail-category-bar">
