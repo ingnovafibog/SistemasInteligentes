@@ -8,3 +8,9 @@ venv/
 .vscode/settings.json
 data/processed/last_update_summary.json
 data/processed/uploads/
+
+# Archivos locales y datos de HERMES
+data/raw/
+data/processed/
+data/dashboard/*.json
+!data/dashboard/categorias.json

@@ -1,0 +1,15 @@
+.DS_Store
+.env
+.env.*
+!.env.example
+*.dump
+*.backup
+*.sqlite*
+*.db
+*.db-*
+/*.xlsx
+/*.csv
+/Revision-*/
+/Revision-*.html
+/Etapa-*.md
+/respaldo-etapas/
