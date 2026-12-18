@@ -4,8 +4,9 @@ fastapi
 itsdangerous
 uvicorn[standard]
 python-multipart
-scikit-learn
-joblib
+# Versiones de los modelos serializados en scripts/ml_classifier/models
+scikit-learn==1.9.0
+joblib==1.5.3
 psycopg2-binary
 
 xlrd
