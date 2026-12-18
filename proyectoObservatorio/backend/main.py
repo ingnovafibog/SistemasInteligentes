@@ -15,6 +15,14 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
+
+from backend.finance import (COLUMNS, CURRENCY, COMPONENTS, EXECUTED, REVIEW, money,
+                             financial_info, review_signature, review_status)
+from backend.project_details import (
+    ensure_details_schema, lock_catalog, name_key, present_details, read_details,
+    rename_research_group, unique_names, write_edit, canonical_groups, director_display_name, group_names,
+)
 
 from backend.database import (
     IS_POSTGRES,
@@ -35,8 +43,8 @@ app = FastAPI(title="Observatorio UNAL API")
 # Las credenciales se configuran por variables de entorno al desplegar. Los
 # valores por defecto solo facilitan la ejecución local y deben reemplazarse.
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin")
-ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin123")
-SESSION_SECRET = os.getenv("SESSION_SECRET", "observatorio-local-change-this-secret")
+ADMIN_PASSWORD = os.environ["ADMIN_PASSWORD"] if IS_POSTGRES else os.getenv("ADMIN_PASSWORD", "admin123")
+SESSION_SECRET = os.getenv("SESSION_SECRET") or secrets.token_urlsafe(48)
 
 app.add_middleware(
     SessionMiddleware,
@@ -56,53 +64,11 @@ app.add_middleware(
 
 @app.on_event("startup")
 def initialize_database() -> None:
-    with get_conn() as conn:
-        if not IS_POSTGRES:
-            return
-        count = conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0]
-        if count or not DB_FILE.exists():
-            return
-
-        source = sqlite3.connect(DB_FILE)
-        source.row_factory = sqlite3.Row
-        try:
-            project_rows = source.execute("SELECT * FROM projects ORDER BY id").fetchall()
-            product_rows = source.execute(
-                "SELECT project_id, tipo, producto FROM project_products ORDER BY id"
-            ).fetchall()
-            keyword_rows = source.execute(
-                "SELECT project_id, palabra FROM project_keywords ORDER BY id"
-            ).fetchall()
-
-            project_columns = [column["name"] for column in source.execute("PRAGMA table_info(projects)")]
-            placeholders = ", ".join("?" for _ in project_columns)
-            conn.execute(
-                f"DELETE FROM project_keywords"
-            )
-            conn.execute(
-                f"DELETE FROM project_products"
-            )
-            conn.execute(
-                f"DELETE FROM projects"
-            )
-            for row in project_rows:
-                conn.execute(
-                    f"INSERT INTO projects ({', '.join(project_columns)}) VALUES ({placeholders})",
-                    tuple(row[column] for column in project_columns),
-                )
-            for row in product_rows:
-                conn.execute(
-                    "INSERT INTO project_products (project_id, tipo, producto) VALUES (?, ?, ?)",
-                    (row["project_id"], row["tipo"], row["producto"]),
-                )
-            for row in keyword_rows:
-                conn.execute(
-                    "INSERT INTO project_keywords (project_id, palabra) VALUES (?, ?)",
-                    (row["project_id"], row["palabra"]),
-                )
-            conn.commit()
-        finally:
-            source.close()
+    # PostgreSQL solo se alimenta por la importación explícita de HERMES.
+    if not IS_POSTGRES:
+        DB_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with get_conn():
+        pass
 
 
 class ProjectIn(BaseModel):
@@ -157,6 +123,7 @@ def get_conn():
 
 def ensure_classification_columns(conn) -> None:
     ensure_database_schema(conn)
+    ensure_details_schema(conn)
     columns = table_columns(conn, "projects")
     migrations = {
         "clasificacion_origen": "ALTER TABLE projects ADD COLUMN clasificacion_origen TEXT DEFAULT 'sin_asignar'",
@@ -218,6 +185,7 @@ def row_to_project(
     row: sqlite3.Row,
     products: dict[str, list[str]] | None = None,
     keywords: list[str] | None = None,
+    details: dict | None = None,
 ) -> dict[str, Any]:
     products = products or {}
     proposed = products.get("propuesto", [])
@@ -249,6 +217,7 @@ def row_to_project(
         "productos_propuestos": proposed,
         "productos_logrados": achieved,
         "productos_esperados": combined,
+        **present_details(row, details or {}),
     }
 
 
@@ -315,17 +284,21 @@ def get_projects() -> list[dict[str, Any]]:
         rows = conn.execute("SELECT * FROM projects ORDER BY id").fetchall()
         products = fetch_products(conn)
         keywords = fetch_keywords(conn)
+        details = read_details(conn)
     return [
-        row_to_project(row, products.get(row["id"], {}), keywords.get(row["id"], []))
+        row_to_project(row, products.get(row["id"], {}), keywords.get(row["id"], []), details.get(row["id"]))
         for row in rows
     ]
 
 
 @app.post("/api/projects", status_code=201, dependencies=[Depends(require_admin)])
 def create_project(project: ProjectIn) -> dict[str, Any]:
-    codigo = clean_optional(project.codigo_hermes)
+    from scripts.project_sources import hermes
+
+    codigo = hermes(project.codigo_hermes) or clean_optional(project.codigo_hermes)
 
     with get_conn() as conn:
+        lock_catalog(conn, IS_POSTGRES)
         next_id = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM projects").fetchone()[0]
         try:
             conn.execute(
@@ -412,80 +385,165 @@ def create_project(project: ProjectIn) -> dict[str, Any]:
     return row_to_project(row, products, keywords)
 
 
-@app.patch("/api/projects/{project_id}/classification", dependencies=[Depends(require_admin)])
-def update_project_classification(
-    project_id: int,
-    classification: ProjectClassificationIn,
-) -> dict[str, Any]:
-    macro_name, sub_name = get_category_labels(
-        classification.macrocategoria_id.strip(),
-        classification.subcategoria_id.strip(),
-    )
-    updated_at = datetime.now(timezone.utc).isoformat()
+class CatalogEdit(BaseModel):
+    sin_ejecucion_disponible: bool = False
+    importes: dict[str, str | None] | None = None
+    modalidad: str | None = None
+    regalias: str | None = None
+    grupos: list[str] | None = None
+    directores: list[str] | None = None
+    categorias: list[ProjectClassificationIn] | None = None
 
+
+class GroupRename(BaseModel):
+    anterior: str
+    nombre: str
+
+
+@app.get("/api/execution-reviews", dependencies=[Depends(require_admin)])
+def execution_reviews():
     with get_conn() as conn:
-        existing = conn.execute(
-            "SELECT id FROM projects WHERE id = ?",
-            (project_id,),
-        ).fetchone()
-        if not existing:
-            raise HTTPException(status_code=404, detail="Proyecto no encontrado.")
+        details = read_details(conn)
+        reviews = {}
+        for row in conn.execute("SELECT id, codigo_hermes, estado FROM projects").fetchall():
+            data = details.get(row["id"], {})
+            sources = data.get("sources", [])
+            info = financial_info(sources, data, row["estado"])
+            status = review_status(info, data)
+            if not status:
+                continue
+            end = next((s["fecha_finalizacion"] for role in ("gru", "productos")
+                        for s in sources if s["fuente"] == role and s.get("fecha_finalizacion")), None)
+            funded = info["interna"] is not None or info["externa"] is not None
+            code = row["codigo_hermes"]
+            reviews[code or f"id-{row['id']}"] = dict(id=row["id"], estado=status,
+                fecha=end, financiado=funded, importe=info["ejecutado"])
+    return sorted(reviews.values(), key=lambda r: (not r["financiado"], r["fecha"] or "9999", r["id"]))
 
-        conn.execute(
-            """
-            UPDATE projects
-            SET macrocategoria_id = ?,
-                macrocategoria = ?,
-                subcategoria_id = ?,
-                subcategoria = ?,
-                clasificacion_origen = 'manual',
-                clasificacion_confianza = 1.0,
-                clasificacion_revisada = 1,
-                clasificacion_actualizada_en = ?
-            WHERE id = ?
-            """,
-            (
-                classification.macrocategoria_id.strip(),
-                macro_name,
-                classification.subcategoria_id.strip(),
-                sub_name,
-                updated_at,
-                project_id,
-            ),
-        )
-        conn.commit()
 
-        try:
-            from scripts.update_from_excel import export_dashboard_json
+@app.get("/api/projects/{project_id}/finance", dependencies=[Depends(require_admin)])
+def finance_evidence(project_id: int):
+    with get_conn() as conn:
+        evidence = []
+        for row in conn.execute("SELECT payload FROM project_sources WHERE project_id = ?", (project_id,)):
+            source = json.loads(row["payload"])
+            if source["fuente"] in ("gru", "productos"):
+                evidence.append({"archivo": source["archivo"], "valores": source.get("importes_originales", {}),
+                                 "conservados": source.get("conservados", {})})
+        history = [dict(row) for row in conn.execute(
+            "SELECT field, payload, changed_at, actor FROM project_edit_history "
+            "WHERE project_id = ? AND (field LIKE 'finanza:%' OR field = ?) ORDER BY changed_at DESC", (project_id, REVIEW))]
+    return {"formula": COMPONENTS, "fuentes": evidence, "historial": history}
 
-            export_dashboard_json(conn)
-        except Exception:
-            pass
 
+@app.patch("/api/projects/{project_id}/catalog", dependencies=[Depends(require_admin)])
+def edit_catalog(project_id: int, edit: CatalogEdit, request: Request) -> dict[str, Any]:
+    with get_conn() as conn:
+        lock_catalog(conn, IS_POSTGRES)
         row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
-        products = fetch_products(conn).get(project_id, {})
-        keywords = [
-            keyword_row["palabra"]
-            for keyword_row in conn.execute(
-                "SELECT palabra FROM project_keywords WHERE project_id = ? ORDER BY palabra",
-                (project_id,),
+        if row is None:
+            raise HTTPException(status_code=404, detail="Proyecto no encontrado.")
+        actor = current_user(request)["username"]
+        from backend.institutional import MODES, ROYALTIES
+        for field, options in (("modalidad", MODES), ("regalias", ROYALTIES)):
+            value = getattr(edit, field)
+            if value is not None:
+                if value and value not in options:
+                    raise HTTPException(status_code=422, detail=f"Valor inválido para {field}.")
+                write_edit(conn, project_id, field, value or None, actor)
+        for label, raw in (edit.importes or {}).items():
+            if label not in COLUMNS.values():
+                raise HTTPException(status_code=422, detail="Rubro financiero desconocido.")
+            amount = money(raw, CURRENCY) if raw is not None else None
+            if raw is not None and (not amount or amount["moneda"] != CURRENCY or len(amount["importe"]) > 32):
+                raise HTTPException(status_code=422, detail=f"Revisa el importe de {label} en {CURRENCY}.")
+            write_edit(conn, project_id, "finanza:" + label, amount["importe"] if amount else None, actor)
+        if edit.sin_ejecucion_disponible or edit.importes:
+            data = read_details(conn).get(project_id, {})
+            info = financial_info(data.get("sources", []), data, row["estado"])
+            if edit.sin_ejecucion_disponible:
+                if review_status(info, data) not in ("pendiente", "revisado"):
+                    raise HTTPException(status_code=409, detail="El proyecto ya no está pendiente de ejecución.")
+                write_edit(conn, project_id, REVIEW, review_signature(info), actor)
+            elif data.get(REVIEW) and review_status(info, data) != "revisado":
+                write_edit(conn, project_id, REVIEW, None, actor)
+        if edit.grupos is not None:
+            write_edit(conn, project_id, "grupos", canonical_groups(edit.grupos, {}), actor)
+        if edit.directores is not None:
+            if any("@" in v or any(c.isdigit() for c in v.split(" · ")[0]) for v in edit.directores):
+                raise HTTPException(status_code=422, detail="Utiliza solo nombres, sin correos ni documentos.")
+            names = unique_names(director_display_name(v) for v in edit.directores)
+            write_edit(conn, project_id, "directores", names, actor)
+        if edit.categorias is not None:
+            categories = []
+            seen = set()
+            for item in edit.categorias:
+                macro_id, sub_id = item.macrocategoria_id.strip(), item.subcategoria_id.strip()
+                macro, sub = get_category_labels(macro_id, sub_id)
+                if (macro_id, sub_id) in seen:
+                    continue
+                seen.add((macro_id, sub_id))
+                categories.append(dict(macrocategoria_id=macro_id, macrocategoria=macro,
+                                       subcategoria_id=sub_id, subcategoria=sub))
+            if row["clasificacion_origen"] == "modelo_ml":
+                write_edit(conn, project_id, "clasificacion_automatica", {
+                    key: row[key] for key in ("macrocategoria_id", "macrocategoria", "subcategoria_id",
+                                              "subcategoria", "clasificacion_confianza")
+                }, actor)
+            write_edit(conn, project_id, "categorias", categories, actor)
+            primary = categories[0] if categories else dict(
+                macrocategoria_id="M00", macrocategoria="Sin asignar",
+                subcategoria_id="M00-S00", subcategoria="Sin asignar"
             )
-        ]
+            conn.execute("""
+                UPDATE projects SET macrocategoria_id = ?, macrocategoria = ?,
+                  subcategoria_id = ?, subcategoria = ?, clasificacion_origen = 'manual',
+                  clasificacion_confianza = 1.0, clasificacion_revisada = 1,
+                  clasificacion_actualizada_en = ? WHERE id = ?
+            """, (*primary.values(), datetime.now(timezone.utc).isoformat(), project_id))
+        conn.commit()
+        row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        return row_to_project(row, fetch_products(conn).get(project_id), fetch_keywords(conn).get(project_id),
+                              read_details(conn).get(project_id))
 
-    return row_to_project(row, products, keywords)
+
+@app.patch("/api/projects/{project_id}/classification", dependencies=[Depends(require_admin)])
+def update_project_classification(project_id: int, classification: ProjectClassificationIn, request: Request):
+    return edit_catalog(project_id, CatalogEdit(categorias=[classification]), request)
+
+
+@app.patch("/api/research-groups", dependencies=[Depends(require_admin)])
+def rename_group(edit: GroupRename, request: Request):
+    if len(group_names(edit.anterior)) != 1 or len(group_names(edit.nombre)) != 1:
+        raise HTTPException(status_code=400, detail="Indica el grupo y el nombre de destino.")
+    updated = 0
+    with get_conn() as conn:
+        lock_catalog(conn, IS_POSTGRES)
+        details = read_details(conn)
+        for row in conn.execute("SELECT * FROM projects").fetchall():
+            groups = present_details(row, details.get(row["id"], {}))["grupos"]
+            if any(name_key(group) == name_key(edit.anterior) for group in groups):
+                updated += 1
+        if not updated:
+            raise HTTPException(status_code=404, detail="Grupo no encontrado.")
+        rename_research_group(conn, edit.anterior, edit.nombre, current_user(request)["username"])
+        conn.commit()
+    return {"proyectos_actualizados": updated}
 
 
 @app.post("/api/projects/import-excel", dependencies=[Depends(require_admin)])
 async def import_projects_excel(
     dry_run: bool = Query(default=True),
-    gru_file: UploadFile = File(...),
-    products_file: UploadFile = File(...),
+    gru_file: UploadFile | None = File(None),
+    products_file: UploadFile | None = File(None),
 ) -> dict[str, Any]:
-    uploads = {
-        "GRU": gru_file,
-        "Productos": products_file,
-    }
-    for label, upload in uploads.items():
+    uploads = [(role, upload) for role, upload in
+               (("gru", gru_file), ("productos", products_file)) if upload is not None]
+    if not uploads:
+        raise HTTPException(status_code=400, detail="Selecciona al menos un reporte.")
+    if len({(role, upload.filename) for role, upload in uploads}) != len(uploads):
+        raise HTTPException(status_code=400, detail="Hay archivos con el mismo nombre en una fuente.")
+    for label, upload in uploads:
         filename = upload.filename or ""
         if not filename.lower().endswith((".xlsx", ".xls")):
             raise HTTPException(
@@ -495,9 +553,10 @@ async def import_projects_excel(
 
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     temp_paths: list[Path] = []
+    reports = []
 
     try:
-        for label, upload in uploads.items():
+        for label, upload in uploads:
             contents = await upload.read()
             if not contents:
                 raise HTTPException(status_code=400, detail=f"El archivo {label} está vacío.")
@@ -510,27 +569,17 @@ async def import_projects_excel(
             ) as temp_file:
                 temp_file.write(contents)
                 temp_paths.append(Path(temp_file.name))
+                reports.append((label, temp_paths[-1], upload.filename))
 
-        from scripts.update_from_excel import load_reports, sync_projects
+        from scripts.update_from_excel import load_source_batch, sync_projects
 
-        projects = load_reports(temp_paths[0], temp_paths[1])
-        summary = sync_projects(projects, dry_run=dry_run)
-        summary["archivo_gru"] = gru_file.filename
-        summary["archivo_productos"] = products_file.filename
-
+        projects = await run_in_threadpool(load_source_batch, reports)
+        summary = await run_in_threadpool(sync_projects, projects, dry_run=dry_run)
+        summary["archivo_gru"] = gru_file.filename if gru_file else None
+        summary["archivo_productos"] = products_file.filename if products_file else None
+        summary["archivos"] = [filename for _, _, filename in reports]
         if not dry_run:
-            with get_conn() as conn:
-                rows = conn.execute("SELECT * FROM projects ORDER BY id").fetchall()
-                products = fetch_products(conn)
-                keywords = fetch_keywords(conn)
-            summary["projects"] = [
-                row_to_project(
-                    row,
-                    products.get(row["id"], {}),
-                    keywords.get(row["id"], []),
-                )
-                for row in rows
-            ]
+            summary["projects"] = await run_in_threadpool(get_projects)
 
         return summary
     except HTTPException:

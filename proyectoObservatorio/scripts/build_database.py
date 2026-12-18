@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-import json
 import re
-import sqlite3
+import sys
 import unicodedata
 from pathlib import Path
 from typing import Any
@@ -134,7 +133,8 @@ def normalize_department(value: str) -> str:
 def normalize_estado(value: str) -> str:
     text = clean_text(value)
     lowered = text.lower()
-    if "final" in lowered:
+    from backend.finance import finished
+    if finished(text):
         return "Finalizado"
     if "ejec" in lowered or "activo" in lowered:
         return "En ejecución"
@@ -170,12 +170,6 @@ def year_from_date(value: object) -> int | None:
     if pd.isna(date):
         return None
     return int(date.year)
-
-
-def load_master() -> pd.DataFrame:
-    df = pd.read_excel(MASTER_FILE)
-    df.columns = [slugify(col) for col in df.columns]
-    return df.fillna("")
 
 
 def build_projects(df: pd.DataFrame) -> pd.DataFrame:
@@ -295,156 +289,21 @@ def build_projects(df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(records)
 
 
-def write_database(projects: pd.DataFrame) -> None:
-    DB_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(DB_FILE) as conn:
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.executescript(
-            """
-            DROP TABLE IF EXISTS project_products;
-            DROP TABLE IF EXISTS projects;
-
-            CREATE TABLE projects (
-              id INTEGER PRIMARY KEY,
-              codigo_hermes TEXT UNIQUE,
-              nombre TEXT NOT NULL,
-              objetivo TEXT,
-              resumen TEXT,
-              departamento TEXT,
-              facultad TEXT,
-              grupo_de_investigacion TEXT,
-              estado TEXT,
-              ods_principal TEXT,
-              area_ocde TEXT,
-              tipo_proyecto TEXT,
-              proteccion_producto TEXT,
-              año_inicio INTEGER,
-              año_fin INTEGER,
-              macrocategoria_id TEXT,
-              macrocategoria TEXT,
-              subcategoria_id TEXT,
-              subcategoria TEXT,
-              clasificacion_origen TEXT DEFAULT 'sin_asignar',
-              clasificacion_confianza REAL,
-              clasificacion_revisada INTEGER DEFAULT 0,
-              clasificacion_actualizada_en TEXT,
-              texto_ml TEXT
-            );
-
-            CREATE TABLE project_products (
-              id INTEGER PRIMARY KEY AUTOINCREMENT,
-              project_id INTEGER NOT NULL,
-              tipo TEXT NOT NULL DEFAULT 'esperado',
-              producto TEXT NOT NULL,
-              FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
-            );
-
-            CREATE TABLE project_keywords (
-              id INTEGER PRIMARY KEY AUTOINCREMENT,
-              project_id INTEGER NOT NULL,
-              palabra TEXT NOT NULL,
-              FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
-            );
-
-            CREATE INDEX idx_projects_estado ON projects(estado);
-            CREATE INDEX idx_projects_departamento ON projects(departamento);
-            CREATE INDEX idx_projects_macro ON projects(macrocategoria_id);
-            """
-        )
-
-        project_columns = [
-            col
-            for col in projects.columns
-            if col
-            not in {
-                "palabras_clave",
-                "productos_propuestos",
-                "productos_logrados",
-                "productos_esperados",
-            }
-        ]
-        projects[project_columns].to_sql("projects", conn, if_exists="append", index=False)
-
-        product_rows = []
-        keyword_rows = []
-        for project in projects.to_dict("records"):
-            for product in project["productos_propuestos"]:
-                product_rows.append(
-                    {"project_id": project["id"], "tipo": "propuesto", "producto": product}
-                )
-            for product in project["productos_logrados"]:
-                product_rows.append(
-                    {"project_id": project["id"], "tipo": "logrado", "producto": product}
-                )
-            for keyword in project["palabras_clave"]:
-                keyword_rows.append({"project_id": project["id"], "palabra": keyword})
-        if product_rows:
-            pd.DataFrame(product_rows).to_sql(
-                "project_products", conn, if_exists="append", index=False
-            )
-        if keyword_rows:
-            pd.DataFrame(keyword_rows).to_sql(
-                "project_keywords", conn, if_exists="append", index=False
-            )
-
-
-def write_dashboard_json(projects: pd.DataFrame) -> None:
-    fields = [
-        "id",
-        "codigo_hermes",
-        "nombre",
-        "objetivo",
-        "departamento",
-        "facultad",
-        "año_inicio",
-        "año_fin",
-        "estado",
-        "ods_principal",
-        "proteccion_producto",
-        "grupo_de_investigacion",
-        "macrocategoria_id",
-        "macrocategoria",
-        "subcategoria_id",
-        "subcategoria",
-        "palabras_clave",
-        "productos_propuestos",
-        "productos_logrados",
-        "productos_esperados",
-    ]
-    records = projects[fields].where(pd.notna(projects[fields]), None).to_dict("records")
-    DASHBOARD_JSON.write_text(
-        json.dumps(records, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-
-
-def write_ml_dataset(projects: pd.DataFrame) -> None:
-    columns = [
-        "id",
-        "codigo_hermes",
-        "nombre",
-        "objetivo",
-        "resumen",
-        "area_ocde",
-        "tipo_proyecto",
-        "proteccion_producto",
-        "texto_ml",
-        "macrocategoria_id",
-        "subcategoria_id",
-    ]
-    projects[columns].to_csv(ML_DATASET, index=False)
-
-
 def main() -> None:
-    df = load_master()
-    projects = build_projects(df)
-    write_database(projects)
-    write_dashboard_json(projects)
-    write_ml_dataset(projects)
+    if __package__ in (None, ""):
+        sys.path.insert(0, str(BASE_DIR))
+    from scripts.update_from_excel import IS_POSTGRES, sync_projects
+
+    if IS_POSTGRES:
+        raise SystemExit("La reconstrucción del catálogo local requiere ejecutar sin DATABASE_URL.")
+    from scripts.limpieza import initial_batch, export_master
+    projects = initial_batch()
+    export_master(projects)
+    summary = sync_projects(projects)
     print(f"Database: {DB_FILE}")
     print(f"Dashboard JSON: {DASHBOARD_JSON}")
     print(f"ML dataset: {ML_DATASET}")
-    print(f"Projects imported: {len(projects)}")
+    print(f"Projects inserted: {summary['proyectos_nuevos']}; updated: {summary['proyectos_actualizados']}")
 
 
 if __name__ == "__main__":
