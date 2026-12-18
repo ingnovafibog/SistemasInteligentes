@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Ancizar+Sans:wght@300;400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="css/styles.css?v=unal-20260514b" />
+  <link rel="stylesheet" href="css/styles.css?v=filters-6a" />
 </head>
 <body>
 
@@ -62,10 +62,15 @@
   </section>
 
   <!-- MAIN CONTENT -->
-  <main class="main-layout">
+  <main class="main-layout filters-closed">
+    <div class="filter-strip">
+      <button id="toggleFilters" type="button" aria-controls="filtersPanel" aria-expanded="false">Filtros (0)</button>
+      <button id="clearActive" class="btn-clear-filters" type="button" hidden>Limpiar todos</button>
+      <div id="activeFilters" aria-label="Filtros activos" role="group"></div>
+    </div>
 
     <!-- SIDEBAR FILTERS -->
-    <aside class="sidebar">
+    <aside class="sidebar" id="filtersPanel">
       <div class="sidebar-header">
         <span class="sidebar-title">Filtros</span>
         <button class="btn-clear-filters" id="btnClearFilters">Limpiar</button>
@@ -75,58 +80,12 @@
         <label class="filter-label">Buscar</label>
         <div class="search-wrap">
           <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-          <input type="text" id="searchInput" class="filter-input search-input" placeholder="Nombre, objetivo o grupo…" />
+          <input type="text" id="searchInput" class="filter-input search-input" aria-label="Buscar por código HERMES, proyecto, grupo o director" placeholder="HERMES, proyecto, grupo o director…" />
         </div>
       </div>
 
-      <div class="filter-group">
-        <label class="filter-label" for="filterDept">Departamento</label>
-        <select id="filterDept" class="filter-select">
-          <option value="">Todos</option>
-        </select>
-      </div>
-
-      <div class="filter-group">
-        <label class="filter-label" for="filterGroup">Grupo de investigación</label>
-        <select id="filterGroup" class="filter-select">
-          <option value="">Todos</option>
-        </select>
-      </div>
-
-      <div class="filter-group">
-        <label class="filter-label" for="filterMacro">Macrocategoría</label>
-        <select id="filterMacro" class="filter-select">
-          <option value="">Todas</option>
-        </select>
-      </div>
-
-      <div class="filter-group">
-        <label class="filter-label" for="filterSub">Subcategoría</label>
-        <select id="filterSub" class="filter-select">
-          <option value="">Todas</option>
-        </select>
-      </div>
-
-      <div class="filter-group">
-        <label class="filter-label" for="filterYear">Año de inicio</label>
-        <select id="filterYear" class="filter-select">
-          <option value="">Todos</option>
-        </select>
-      </div>
-
-      <div class="filter-group">
-        <label class="filter-label" for="filterProtection">Susceptible de protección</label>
-        <select id="filterProtection" class="filter-select">
-          <option value="">Todos</option>
-        </select>
-      </div>
-
-      <div class="filter-group">
-        <label class="filter-label" for="filterEstado">Estado</label>
-        <select id="filterEstado" class="filter-select">
-          <option value="">Todos</option>
-        </select>
-      </div>
+      <div id="catalogFilters"></div>
+      <button type="button" class="btn-login hidden" id="btnReviews">Revisar ejecución</button>
     </aside>
 
     <!-- CONTENT AREA -->
@@ -136,6 +95,7 @@
       <div class="toolbar">
         <div class="results-count">
           Mostrando <strong id="resultsCount">0</strong> proyectos
+          <span id="catalogSource" class="hidden"></span>
         </div>
         <div class="toolbar-actions">
           <button class="export-btn" id="btnExportCsv" title="Descargar CSV filtrado">
@@ -170,7 +130,7 @@
               <th>Grupo</th>
               <th>Categoría</th>
               <th>Protección</th>
-              <th>Año</th>
+              <th>Año de propuesta</th>
               <th>Estado</th>
             </tr>
           </thead>
@@ -205,7 +165,7 @@
 
           <section class="chart-panel chart-panel-wide">
             <div class="chart-header">
-              <h3>Proyectos por año</h3>
+              <h3>Proyectos por año de propuesta</h3>
             </div>
             <div class="bar-chart compact" id="chartYears"></div>
           </section>
@@ -215,6 +175,35 @@
               <h3>Proyectos por macrocategoría</h3>
             </div>
             <div class="bar-chart" id="chartCategories"></div>
+          </section>
+          <section class="chart-panel chart-panel-wide">
+            <div class="chart-header"><h3>Modalidad del proyecto</h3></div>
+            <div class="bar-chart" id="chartModalities"></div>
+          </section>
+          <section class="chart-panel chart-panel-wide">
+            <div class="chart-header"><h3>Grupos de investigación</h3></div>
+            <div class="bar-chart" id="chartGroups"></div>
+          </section>
+          <section class="chart-panel chart-panel-wide">
+            <div class="chart-header"><h3>Información financiera</h3></div>
+            <div id="fundingCards" class="money-cards"></div>
+            <p class="money-note">El presupuesto suma financiación interna y externa en los estados admitidos desde la aprobación. No implica desembolso. La ejecución corresponde exclusivamente a proyectos finalizados.</p>
+            <div class="money-controls">
+              <label>Indicador<select id="fundingMetric" class="filter-input">
+                <option value="total">Presupuesto registrado</option>
+                <option value="resources">Presupuesto por fuente interna y externa</option>
+                <option value="executed">Valor ejecutado</option>
+              </select></label>
+              <label>Desglose<select id="fundingBreakdown" class="filter-input">
+                <option value="year">Por año de propuesta</option>
+                <option value="state">Por estado del proyecto</option>
+                <option value="department">Por departamento</option>
+                <option value="mode">Por modalidad del proyecto</option>
+                <option value="type">Por tipo de proyecto</option>
+                <option value="group">Por grupo de investigación</option>
+              </select></label>
+            </div>
+            <div id="chartFunding"></div>
           </section>
         </div>
       </div>
@@ -239,6 +228,24 @@
   </div>
 
   <!-- LOGIN MODAL -->
+  <dialog id="executionReviews" aria-labelledby="reviewTitle">
+    <div class="review-header">
+      <div class="detail-section-label">Administración · Proyectos finalizados</div>
+      <h2 id="reviewTitle">Revisar valor ejecutado</h2>
+      <p class="money-note">Primero se muestran los proyectos con financiación registrada. Esta no implica aprobación ni desembolso.</p>
+      <div class="review-actions">
+        <strong id="reviewCount"></strong>
+        <select id="reviewFilter" class="filter-input" aria-label="Estado de revisión">
+          <option value="pendiente">Pendientes</option>
+          <option value="revisado">Revisados sin información</option>
+          <option value="corregido">Valores corregidos</option>
+        </select>
+      </div>
+      <div id="reviewMessage" role="status"></div>
+    </div>
+    <div id="reviewList"></div>
+    <form method="dialog" class="review-footer"><button class="btn-cancel">Posponer y cerrar</button></form>
+  </dialog>
   <div class="modal-overlay hidden" id="loginModal">
     <div class="modal-panel modal-login">
       <div class="modal-form-header">
@@ -360,7 +367,7 @@
           </div>
 
           <div class="form-group">
-            <label class="form-label" for="f_año_inicio">Año de inicio *</label>
+            <label class="form-label" for="f_año_inicio">Año de propuesta *</label>
             <input type="number" id="f_año_inicio" class="form-input" min="2000" max="2035" required placeholder="2024" />
           </div>
 
@@ -406,6 +413,6 @@
     </div>
   </div>
 
-  <script src="js/app.js?v=unal-20260514"></script>
+  <script src="js/app.js?v=filters-6d"></script>
 </body>
 </html>
