@@ -197,6 +197,22 @@ class CatalogImportTest(unittest.TestCase):
             self.assertEqual(set(by_code["130"]["grupos"]), {"Grupo A", "Grupo B"})
             self.assertEqual(by_code["131"]["grupos"], ["Grupo A"])
 
+    def test_preserve_original_products_and_ids_across_imports(self):
+        batch = self.make_batch([[130, "Título", "Objetivo", "Resumen", "Activo",
+                                  "2020-01-01", "D", "A", "Registro único de proyectos"]])
+        importer.sync_projects(batch)
+        with sqlite3.connect(self.db) as conn:
+            conn.executemany("INSERT INTO project_products (project_id,tipo,producto) VALUES (1,'logrado',?)",
+                             [("Memorias",), ("memorias",)])
+            old = conn.execute("SELECT id, producto FROM project_products ORDER BY id").fetchall()
+        batch.attrs["evidence"]["130"][0]["productos_logrados"] = ["MEMORIAS", "Artículo", "articulo"]
+        for _ in range(2):
+            importer.sync_projects(batch)
+            with sqlite3.connect(self.db) as conn:
+                rows = conn.execute("SELECT id, producto FROM project_products ORDER BY id").fetchall()
+                self.assertEqual(rows[:2], old)
+                self.assertEqual([text for _, text in rows[2:]], ["Artículo"])
+
     def test_finance_roundtrip_and_override(self):
         from scripts.limpieza import export_master
         from openpyxl import load_workbook

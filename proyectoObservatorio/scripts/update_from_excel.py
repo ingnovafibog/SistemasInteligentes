@@ -283,10 +283,17 @@ def consolidate_evidence(conn, project_id, sources, *, evidence_only=False):
     if evidence_only:
         return changed
     for field, kind in (("productos_propuestos", "propuesto"), ("productos_logrados", "logrado")):
-        current = sorted(set(fetch_products(conn, project_id, kind)))
-        combined = sorted(unique_names(current + [v for source in sources for v in source[field]]))
-        if combined != current:
-            changed = replace_products(conn, project_id, combined, kind) or changed
+        # Conservar incluso las variantes históricas y sus IDs. Normalizar solo
+        # para decidir si hace falta agregar un producto del lote actual.
+        known = {name_key(value) for value in fetch_products(conn, project_id, kind)}
+        incoming = unique_names(v for source in sources for v in source[field])
+        for product in incoming:
+            if name_key(product) not in known:
+                conn.execute(
+                    "INSERT INTO project_products (project_id, tipo, producto) VALUES (?, ?, ?)",
+                    (project_id, kind, product),
+                )
+                changed = True
     reported = unique_names([
         value for source in sources for value in source["complementos"].get("Protección de productos", [])
     ])
@@ -702,7 +709,8 @@ def sync_projects(projects: pd.DataFrame, dry_run: bool = False) -> dict[str, An
         next_id = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM projects").fetchone()[0]
         processed = set()
         try:
-            for project in projects.to_dict("records"):
+            # La evidencia en attrs puede ser grande. Evitar que pandas la copie por columna.
+            for project in pd.DataFrame(projects).to_dict("records"):
                 raw_code = project.get("codigo_hermes")
                 code = hermes(raw_code) or clean_text(raw_code)
                 if not code:
